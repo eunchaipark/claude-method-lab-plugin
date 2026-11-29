@@ -9,12 +9,14 @@ const SOURCE = 'git+https://github.com/eunchaipark/claude-method-lab'
 let repo = ''
 const PANE = 'usage-lens'
 const DAYS = 7
-const CONTEXT_WARN = 60
+// 방법론 v4 규칙: 문맥 40%를 넘으면 NEXT.md에 이어 할 곳을 쓰고 새 세션으로 교대
+const CONTEXT_WARN = 40
 
 const live = atom({ plugin: 'usage-lens', key: 'live' } as const, null, { shape: 'live-1' })
 const history = atom({ plugin: 'usage-lens', key: 'history' } as const, null, { shape: 'history-1' })
 const feedback = atom({ plugin: 'usage-lens', key: 'feedback' } as const, [], { shape: 'feedback-2' })
 const message = atom({ plugin: 'usage-lens', key: 'message' } as const, '')
+const retro = atom({ plugin: 'usage-lens', key: 'retro' } as const, '')
 
 const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0)
 const short = (n: number) =>
@@ -27,6 +29,7 @@ function day(ms: number): string {
 }
 
 let warned = false
+let retroToasted = false
 
 /** 분석기 명령 하나를 돌린다. 실패하면 null. */
 async function lens($: EngineInterface, args: string[], timeoutMs = 120_000): Promise<string | null> {
@@ -67,7 +70,7 @@ async function refreshLive($: EngineInterface): Promise<Live> {
   $.ui.status(value.contextPercent != null ? `렌즈 문맥 ${value.contextPercent}%` : undefined)
   if (!warned && value.contextPercent != null && value.contextPercent >= CONTEXT_WARN) {
     warned = true
-    $.ui.toast(`문맥이 ${value.contextPercent}% — 다시 읽는 비용이 커진다. 새 세션을 고려`, { timeoutMs: 8000 })
+    $.ui.toast(`문맥이 ${value.contextPercent}% — v4 규칙(${CONTEXT_WARN}%)을 넘었다. NEXT.md에 이어 할 곳을 쓰고 새 세션으로 교대`, { timeoutMs: 8000 })
   }
   return value
 }
@@ -89,6 +92,78 @@ async function refreshHistory($: EngineInterface): Promise<History> {
   }
   await update($, history, () => value)
   return value
+}
+
+/** `version list`(`--json`이 있으면 그것)에서 오늘 날짜가 든 버전의 키(v4 같은 첫 낱말). 못 찾으면 null. */
+async function currentVersion($: EngineInterface, today: string): Promise<string | null> {
+  const within = (since?: string, until?: string | null) =>
+    !!since && since <= today && (!until || !/^\d{4}-\d{2}-\d{2}$/.test(until) || today <= until)
+  const json = await lens($, ['version', 'list', '--json'], 60_000)
+  if (json !== null) {
+    try {
+      const data = JSON.parse(json) as unknown
+      const list = (Array.isArray(data) ? data : (data as { versions?: unknown[] }).versions ?? []) as {
+        key?: string
+        name?: string
+        since?: string
+        until?: string | null
+      }[]
+      const hit = list.filter(v => within(v.since, v.until)).pop()
+      const key = hit?.key ?? hit?.name?.split(/\s+/)[0]
+      if (key) return key
+    } catch {
+      // 아래 글 출력으로
+    }
+  }
+  const text = await lens($, ['version', 'list'], 60_000)
+  if (text === null) return null
+  let found: string | null = null
+  for (const line of text.split(/\r?\n/)) {
+    const [name, range] = line.split('\t')
+    const m = range?.match(/(\d{4}-\d{2}-\d{2})\s*~\s*(\S+)?/)
+    if (name && m && within(m[1], m[2])) found = name.trim().split(/\s+/)[0] ?? null
+  }
+  return found
+}
+
+type RetroCache = { day: string; version: string; line: string }
+
+/**
+ * 지금 버전의 `retro --json`을 보고 성공 기준을 모두 넘었거나 개선 후보가 있으면 '회고 권장' 한 줄.
+ * 무거워서 하루 한 번만 돌리고 $.store에 둔다. 실패·명령 없음이면 조용히 넘어간다(캐시도 안 함).
+ */
+async function checkRetro($: EngineInterface): Promise<void> {
+  try {
+    const today = day(await $.clock.now())
+    let cached = (await $.store.get('retro')) as RetroCache | undefined
+    if (cached?.day !== today) {
+      const version = await currentVersion($, today)
+      if (version === null) return
+      const out = await lens($, ['retro', version, '--json'], 300_000)
+      if (out === null) return
+      const data = JSON.parse(out) as {
+        criteria?: { rows?: { met?: boolean | null }[] }
+        candidates?: { title?: string }[]
+      }
+      const rows = data.criteria?.rows ?? []
+      const candidates = data.candidates ?? []
+      const allMet = rows.length > 0 && rows.every(r => r.met === true)
+      const line =
+        allMet || candidates.length > 0
+          ? `회고 권장: ${candidates[0]?.title ?? '성공 기준을 모두 넘음'} — ccusage-lens retro ${version}`
+          : ''
+      cached = { day: today, version, line }
+      await $.store.set('retro', cached)
+    }
+    const line = cached.line
+    await update($, retro, () => line)
+    if (line !== '' && !retroToasted) {
+      retroToasted = true
+      $.ui.toast(line, { timeoutMs: 8000 })
+    }
+  } catch {
+    // 조용히 넘어간다
+  }
 }
 
 type CliFeedback = {
@@ -169,6 +244,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'lens-feedback', description: '구조 피드백 남기기: /lens-feedback #태그 글' })
     await $.command.register({ name: 'lens-analyze', description: '분석기 규칙으로 구조를 분석해 Claude 피드백으로 저장' })
     void refreshLive($)
+    void checkRetro($)
     return next(e)
   })
 
@@ -183,6 +259,7 @@ export const register: Register = (on, options) => {
     await refreshLive($)
     void refreshHistory($)
     void refreshFeedback($)
+    void checkRetro($)
     return { text: '사용량 렌즈 칸을 열었다.' }
   })
 
@@ -198,6 +275,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'lens-analyze' }, async $ => {
     await $.ui.open({ id: PANE, title: '사용량 렌즈' })
+    void checkRetro($)
     return { text: await runAnalyze($) }
   })
 
@@ -207,11 +285,13 @@ export const register: Register = (on, options) => {
     const past = await read($, history)
     const notes = await read($, feedback)
     const note = await read($, message)
+    const advice = await read($, retro)
     const width = Math.max(10, Math.min(30, (e.viewport?.columns ?? 40) - 24))
     const bar = (share: number) => '■'.repeat(Math.max(1, Math.round((share / 100) * width)))
 
     return (
       <Box flexDirection="column" gap={1}>
+        {advice !== '' && <Text color="yellow">{advice}</Text>}
         <Box flexDirection="column">
           <Text bold>이 세션</Text>
           {now === null ? (

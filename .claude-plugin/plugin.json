@@ -1,6 +1,6 @@
 {
   "name": "usage-lens",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "이 세션의 토큰 사용과 ccusage-lens 분석을 채팅 옆 칸에 보여 주고, 구조 피드백을 남기게 한다",
   "types": "./types/index.d.ts",
   "userConfig": {

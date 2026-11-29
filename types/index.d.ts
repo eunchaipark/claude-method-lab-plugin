@@ -35,6 +35,8 @@ declare module 'claude-code' {
       history: Shaped<History | null>
       feedback: Shaped<Feedback[]>
       message: string
+      /** '회고 권장: …' 한 줄, 없으면 '' */
+      retro: string
     }
   }
 }

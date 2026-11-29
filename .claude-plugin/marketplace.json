@@ -1,5 +1,5 @@
 {
   "name": "claude-method-lab-plugin",
   "owner": { "name": "eunchaipark" },
-  "plugins": [{ "name": "usage-lens", "source": "./" }]
+  "plugins": [{ "name": "usage-lens", "source": "./", "version": "0.3.0" }]
 }
